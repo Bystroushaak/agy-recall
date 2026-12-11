@@ -1,0 +1,12 @@
+threshold = 0.5
+top_k = 3
+min_prompt_chars = 12
+
+[[source]]
+scope = "local"
+path = "~/.gemini/config/memory/topics"
+
+# Optional additional read-only memory directories:
+# [[source]]
+# scope = "global"
+# path = "~/notes/ai-memory"

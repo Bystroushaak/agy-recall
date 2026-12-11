@@ -1,0 +1,25 @@
+{
+  "agy-recall": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "/home/USER/.cache/agy-recall/venv/bin/python /home/USER/.gemini/config/skills/agy-recall/agy_recall.py hook-session",
+        "timeout": 120
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "/home/USER/.cache/agy-recall/venv/bin/python /home/USER/.gemini/config/skills/agy-recall/agy_recall.py hook-invocation",
+        "timeout": 30
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "/home/USER/.cache/agy-recall/venv/bin/python /home/USER/.gemini/config/skills/agy-recall/memory_extractor.py hook-stop",
+        "timeout": 15
+      }
+    ]
+  }
+}

@@ -1,0 +1,74 @@
+{
+  "type": "object",
+  "properties": {
+    "skip": {
+      "type": "boolean",
+      "description": "True if this transcript slice has nothing durable worth remembering."
+    },
+    "episode": {
+      "type": "object",
+      "properties": {
+        "slug": {
+          "type": "string",
+          "description": "Short lowercase ASCII slug (2-5 hyphenated words)."
+        },
+        "title": {
+          "type": "string",
+          "description": "Short descriptive title for the episode."
+        },
+        "summary": {
+          "type": "string",
+          "description": "One-sentence summary of what happened in this slice."
+        },
+        "bullets": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Concrete episodic details, file paths, decisions, and verbatim user quotes."
+        }
+      },
+      "required": ["slug", "title", "summary", "bullets"]
+    },
+    "topic_updates": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "filename": {
+            "type": "string",
+            "description": "Lowercase ASCII filename under topics/ ending with .md; prefer reusing existing topic files."
+          },
+          "name": {
+            "type": "string",
+            "description": "Topic slug name for YAML frontmatter."
+          },
+          "description": {
+            "type": "string",
+            "description": "One-line description for YAML frontmatter and the L0 topic map."
+          },
+          "section_heading": {
+            "type": "string",
+            "description": "Optional subheading for appended bullets; empty string if none."
+          },
+          "bullets": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Distilled durable facts to append."
+          }
+        },
+        "required": ["filename", "name", "description", "section_heading", "bullets"]
+      }
+    },
+    "now_live_bullets": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Complete refreshed list of 4-6 short live-state bullets for NOW.md ONLY if current live state changed; empty array to leave NOW.md unchanged."
+    }
+  },
+  "required": ["skip", "topic_updates", "now_live_bullets"]
+}

@@ -1,0 +1,19 @@
+[project]
+name = "agy-recall"
+version = "0.1.0"
+description = "Three-tier associative memory and async transcript distiller for Antigravity"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "fastembed>=0.9.0",
+    "numpy>=2.0.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["skills/agy-recall"]
+testpaths = ["tests"]
