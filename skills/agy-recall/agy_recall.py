@@ -463,6 +463,11 @@ def load_embedder() -> Embedder:
     return embed
 
 
+def index_signature(text: str) -> str:
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    return f"{CHUNK_FORMAT_VERSION}:{digest}"
+
+
 def update_index(
     db: sqlite3.Connection,
     sources: list[MemorySource],
@@ -488,8 +493,7 @@ def update_index(
 
         for path in find_memory_files(source.directory):
             text = path.read_text()
-            digest = hashlib.sha256(text.encode()).hexdigest()
-            sha = f"{CHUNK_FORMAT_VERSION}:{digest}"
+            sha = index_signature(text)
             present[str(path)] = sha
             if known.get(str(path)) != sha:
                 changed.append((path, source.scope, sha, text))
@@ -611,7 +615,7 @@ def split_frontmatter(text: str) -> tuple[str, str]:
         return "", text
 
     frontmatter = text[4:end]
-    match = re.search(r"^description:\s*(.+)$", frontmatter, re.MULTILINE)
+    match = re.search(r"^description:[ \t]*(.*)$", frontmatter, re.MULTILINE)
     description = match.group(1).strip().strip("\"'") if match else ""
     return description, text[end + 4 :]
 

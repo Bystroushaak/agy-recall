@@ -45,7 +45,7 @@
           },
           "description": {
             "type": "string",
-            "description": "One-line description for YAML frontmatter and the L0 topic map."
+            "description": "One-line description for YAML frontmatter and the L0 topic map (updates existing topic description when non-empty)."
           },
           "section_heading": {
             "type": "string",
@@ -56,10 +56,28 @@
             "items": {
               "type": "string"
             },
-            "description": "Distilled durable facts to append."
+            "description": "New durable facts to append (omit facts already captured identically in relevant topic excerpts)."
+          },
+          "supersedes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "old_bullet": {
+                  "type": "string",
+                  "description": "Exact text of the outdated bullet from an existing auto-extracted topic section."
+                },
+                "new_bullet": {
+                  "type": "string",
+                  "description": "Corrected durable fact that replaces old_bullet."
+                }
+              },
+              "required": ["old_bullet", "new_bullet"]
+            },
+            "description": "Corrections replacing outdated bullets in existing auto-extracted topic sections; empty array if none."
           }
         },
-        "required": ["filename", "name", "description", "section_heading", "bullets"]
+        "required": ["filename", "name", "description", "section_heading", "bullets", "supersedes"]
       }
     },
     "now_live_bullets": {

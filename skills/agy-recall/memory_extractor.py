@@ -46,6 +46,9 @@ MAX_TURN_CHARS = 1200
 AGY_TIMEOUT_SECONDS = 180
 # Linux caps a single argv string at 128 KiB (MAX_ARG_STRLEN); leave some headroom.
 MAX_PROMPT_BYTES = 120_000
+MAX_RELEVANT_EXCERPTS_BYTES = 16_000
+RELEVANT_TOPICS_TOP_K = 6
+RELEVANT_TOPICS_THRESHOLD = 0.35
 TURN_SEPARATOR = "\n\n"
 
 MAP_START_MARKER = "<!-- AUTO-GENERATED-MAP-START -->"
@@ -54,6 +57,11 @@ PIN_HEADING_PREFIXES = ("## pinned", "## připnuté", "## pripnute")
 
 USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
 SAFE_SLUG_RE = re.compile(r"[^a-z0-9-]+")
+BULLET_DATE_RE = re.compile(r"^\[(\d{4}-\d{2}-\d{2})\]\s*")
+AUTO_MARKER = "<!-- agy:auto -->"
+AUTO_SUFFIX_RE = re.compile(
+    rf" {re.escape(AUTO_MARKER)}(?: \*\*Detail \(L2\):\*\* `episodes/[^`]+`)?$"
+)
 
 log = logging.getLogger("memory_extractor")
 
@@ -125,11 +133,14 @@ def run_stop_hook(event: dict) -> None:
 
 
 def record_seen_transcript(conversation_id: str, transcript_path: Path) -> None:
-    state = load_state()
-    entry = state.setdefault(conversation_id, {})
-    entry["transcript_path"] = str(transcript_path)
-    entry.setdefault("last_step_index", -1)
-    save_state(state)
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    with open(STATE_PATH.with_suffix(".lock"), "w") as lock_file:
+        fcntl.flock(lock_file, fcntl.LOCK_EX)
+        state = load_state()
+        entry = state.setdefault(conversation_id, {})
+        entry["transcript_path"] = str(transcript_path)
+        entry.setdefault("last_step_index", -1)
+        save_state(state)
 
 
 def has_extractable_work(active_conversation: str) -> bool:
@@ -249,42 +260,53 @@ def process_conversation(
             return False
 
     changed = False
-    while turns:
-        batch = take_batch(conv_id, turns)
-        turns = turns[len(batch) :]
-        prompt = build_extraction_prompt(conv_id, batch)
-        log.info(
-            "extracting %s (%d turns, steps %d..%d) with %s",
-            conv_id,
-            len(batch),
-            batch[0].step_index,
-            batch[-1].step_index,
-            model or "default",
-        )
-        result = invoke_agy_extractor(prompt, model)
-        if result is None:
-            break
+    try:
+        while turns:
+            relevant_excerpts = retrieve_relevant_topic_excerpts(turns)
+            batch = take_batch(conv_id, turns, relevant_excerpts)
+            turns = turns[len(batch) :]
+            prompt = build_extraction_prompt(conv_id, batch, relevant_excerpts)
+            log.info(
+                "extracting %s (%d turns, steps %d..%d) with %s",
+                conv_id,
+                len(batch),
+                batch[0].step_index,
+                batch[-1].step_index,
+                model or "default",
+            )
+            result = invoke_agy_extractor(prompt, model)
+            if result is None:
+                break
 
-        if result.get("skip", False):
-            log.info("extractor returned skip=true for %s", conv_id)
-        else:
-            apply_extraction(conv_id, transcript, batch, result)
-            changed = True
+            if result.get("skip", False):
+                log.info("extractor returned skip=true for %s", conv_id)
+            else:
+                apply_extraction(conv_id, transcript, batch, result)
+                changed = True
 
-        entry["last_step_index"] = batch[-1].step_index
-        entry["last_extracted_at"] = datetime.now().isoformat(timespec="seconds")
-        save_conversation_entry(conv_id, entry)
+            entry["last_step_index"] = batch[-1].step_index
+            entry["last_extracted_at"] = datetime.now().isoformat(timespec="seconds")
+            save_conversation_entry(conv_id, entry)
+    except Exception:
+        if changed:
+            rebuild_topic_map()
+            reindex_recall()
+        raise
 
     return changed
 
 
-def take_batch(conv_id: str, turns: list[TranscriptTurn]) -> list[TranscriptTurn]:
+def take_batch(
+    conv_id: str,
+    turns: list[TranscriptTurn],
+    relevant_excerpts: str = "",
+) -> list[TranscriptTurn]:
     """
     Return the longest leading run of turns whose prompt fits in one argument.
 
     Always returns at least one turn so that the caller makes progress.
     """
-    size = len(build_extraction_prompt(conv_id, []).encode())
+    size = len(build_extraction_prompt(conv_id, [], relevant_excerpts).encode())
     count = 0
     for turn in turns:
         size += len(format_turn(turn).encode()) + len(TURN_SEPARATOR)
@@ -385,10 +407,19 @@ def truncate_text(text: str, limit: int) -> str:
     return text[:limit].rstrip() + " [truncated]"
 
 
-def build_extraction_prompt(conv_id: str, turns: list[TranscriptTurn]) -> str:
+def build_extraction_prompt(
+    conv_id: str,
+    turns: list[TranscriptTurn],
+    relevant_excerpts: str = "",
+) -> str:
     now_text = NOW_PATH.read_text().strip() if NOW_PATH.exists() else "(empty)"
     topics_catalog = format_topics_catalog()
     dialogue = TURN_SEPARATOR.join(format_turn(t) for t in turns)
+    excerpts_block = (
+        f"Relevant excerpts from existing L1 topics:\n{relevant_excerpts}\n\n"
+        if relevant_excerpts
+        else ""
+    )
 
     return (
         "You are a background dry-index distiller for a local AI memory store.\n"
@@ -397,19 +428,136 @@ def build_extraction_prompt(conv_id: str, turns: list[TranscriptTurn]) -> str:
         "Match the language of the conversation slice (or English if mixed).\n"
         "Rules:\n"
         "- SLICE-ONLY (no re-narration): capture ONLY what actually happened in this transcript slice. "
-        "Do not pad by repeating facts already present in NOW.md or older history as if they just happened.\n"
+        "Do not pad by repeating facts already present in NOW.md, relevant topic excerpts, or older history.\n"
         "- AS-OF vantage: preserve what was known, decided, or still open at this moment without hindsight.\n"
         "- LIVED vs. WITNESSED: clearly distinguish events that happened directly in this session from "
         "external or imported records (always attribute external sources explicitly).\n"
         "- Concrete fidelity: keep exact file paths, verbatim user quotes, key decisions, and open questions.\n"
         "- Ignore transient small talk, debugging noise, or things already captured identically.\n"
+        "- CORRECTIONS: only correct bullets marked <!-- agy:auto --> in relevant topic excerpts. "
+        "If a fact changed, use `supersedes` with the exact `old_bullet` (omit marker and L2 link) and corrected `new_bullet` instead of appending a duplicate. "
+        "Also provide an updated `description` if the topic summary changed.\n"
         "- If nothing durable happened in this slice, return skip=true.\n"
         "- Prefer updating existing L1 topic files listed below rather than inventing redundant new files.\n"
         "- Only populate now_live_bullets if current live state in NOW.md actually changed; otherwise return [].\n\n"
         f"Current NOW.md (L0):\n{now_text}\n\n"
         f"Existing L1 topic files:\n{topics_catalog}\n\n"
+        f"{excerpts_block}"
         f"New transcript slice (conversation {conv_id}):\n{dialogue}\n"
     )
+
+
+def retrieve_relevant_topic_excerpts(turns: list[TranscriptTurn]) -> str:
+    """
+    Retrieve bounded excerpts from existing L1 topics relevant to the slice.
+
+    Uses the agy_recall semantic index when available and falls back to a
+    lightweight lexical match over TOPICS_DIR so extraction still sees existing
+    bullets without requiring the ONNX model.
+    """
+    if not TOPICS_DIR.exists():
+        return ""
+
+    topic_files = sorted(TOPICS_DIR.glob("*.md"))
+    if not topic_files:
+        return ""
+
+    query = "\n".join(t.text for t in turns)[:4000]
+    if not query.strip():
+        return ""
+
+    excerpts = retrieve_excerpts_via_index(query)
+    if excerpts is None:
+        excerpts = retrieve_excerpts_lexically(query, topic_files)
+
+    return format_relevant_excerpts(excerpts)
+
+
+def retrieve_excerpts_via_index(query: str) -> list[tuple[str, str, str]] | None:
+    try:
+        import agy_recall
+
+        if not agy_recall.INDEX_PATH.exists():
+            return None
+
+        topics_root = TOPICS_DIR.resolve()
+        with agy_recall.open_index(agy_recall.INDEX_PATH) as db:
+            # A previous batch may have edited L1 since the last reindex.
+            # Use on-disk lexical retrieval until the worker refreshes the index.
+            indexed = {
+                path: sha for path, sha in db.execute("SELECT path, sha FROM files")
+                if Path(path).parent == topics_root
+            }
+            current = {
+                str(path): agy_recall.index_signature(path.read_text())
+                for path in agy_recall.find_memory_files(topics_root)
+            }
+            if not indexed or indexed != current:
+                return None
+
+            embedder = agy_recall.load_embedder()
+            hits = agy_recall.recall(
+                db,
+                embedder,
+                query,
+                scopes=agy_recall.ALWAYS_ACTIVE_SCOPES,
+                top_k=RELEVANT_TOPICS_TOP_K * 2,
+                threshold=RELEVANT_TOPICS_THRESHOLD,
+                exclude=set(),
+            )
+    except Exception as e:
+        log.debug("semantic topic excerpt lookup unavailable: %s", e)
+        return None
+
+    matched = [
+        (hit.path.name, hit.heading, hit.body)
+        for hit in hits
+        if hit.path.resolve().parent == topics_root
+    ]
+    return matched[:RELEVANT_TOPICS_TOP_K]
+
+
+def retrieve_excerpts_lexically(
+    query: str,
+    topic_files: list[Path],
+) -> list[tuple[str, str, str]]:
+    import agy_recall
+
+    query_tokens = set(agy_recall.normalize_tokens(query))
+    if not query_tokens:
+        return []
+
+    scored: list[tuple[int, str, str, str]] = []
+    for path in topic_files:
+        _, chunks = agy_recall.split_into_chunks(path.read_text())
+        for chunk in chunks:
+            doc_tokens = set(agy_recall.normalize_tokens(f"{path.stem} {chunk.heading} {chunk.body}"))
+            overlap = len(query_tokens & doc_tokens)
+            if overlap > 0:
+                scored.append((overlap, path.name, chunk.heading, chunk.body))
+
+    scored.sort(key=lambda item: (-item[0], item[1], item[2]))
+    return [(name, heading, body) for _, name, heading, body in scored[:RELEVANT_TOPICS_TOP_K]]
+
+
+def format_relevant_excerpts(excerpts: list[tuple[str, str, str]]) -> str:
+    if not excerpts:
+        return ""
+
+    blocks: list[str] = []
+    used_bytes = 0
+    for filename, heading, body in excerpts:
+        header = f"### topics/{filename}" + (f" § {heading}" if heading else "")
+        block = f"{header}\n{body.strip()}"
+        block_bytes = len(block.encode()) + 2
+        if blocks and used_bytes + block_bytes > MAX_RELEVANT_EXCERPTS_BYTES:
+            break
+        if block_bytes > MAX_RELEVANT_EXCERPTS_BYTES:
+            block = block.encode()[:MAX_RELEVANT_EXCERPTS_BYTES].decode("utf-8", errors="ignore")
+        blocks.append(block)
+        used_bytes += len(block.encode()) + 2
+
+    return "\n\n".join(blocks)
 
 
 def format_turn(turn: TranscriptTurn) -> str:
@@ -551,41 +699,115 @@ def write_episode(
 
 def apply_topic_update(topic: dict, episode_rel: str | None) -> None:
     bullets = [b.strip() for b in topic.get("bullets", []) if b.strip()]
-    if not bullets:
-        return
-
-    TOPICS_DIR.mkdir(parents=True, exist_ok=True)
+    supersedes = [
+        item
+        for item in topic.get("supersedes", [])
+        if isinstance(item, dict)
+        and (item.get("old_bullet") or "").strip()
+        and (item.get("new_bullet") or "").strip()
+    ]
     raw_filename = topic.get("filename", "").strip()
     stem = sanitize_slug(Path(raw_filename).stem or topic.get("name", "misc"))
     path = TOPICS_DIR / f"{stem}.md"
-    name = sanitize_slug(topic.get("name", stem))
-    description = topic.get("description", "").strip()
-    section_heading = topic.get("section_heading", "").strip()
-
-    lines = []
-    if section_heading:
-        lines.append(f"\n## {section_heading}")
-    for bullet in bullets:
-        lines.append(f"- {bullet}")
-    if episode_rel:
-        lines.append(f"- **Detail (L2):** `{episode_rel}`")
-    addition = "\n".join(lines) + "\n"
-
-    if path.exists():
-        existing = path.read_text().rstrip()
-        path.write_text(existing + "\n" + addition)
-    else:
-        header = (
-            f"---\n"
-            f"name: {name}\n"
-            f"description: {description or name}\n"
-            f"---\n\n"
-            f"# {section_heading or name}\n\n"
+    name = sanitize_slug(topic.get("name", "") or stem)
+    description = " ".join(topic.get("description", "").splitlines()).strip()
+    heading = topic.get("section_heading", "").strip()
+    original = path.read_text() if path.exists() else None
+    if original is None:
+        if not bullets and not supersedes:
+            return
+        text = (
+            f"---\nname: {name}\ndescription: {description or name}\n---\n\n"
+            f"# {heading or name}\n"
         )
-        bullet_lines = [f"- {b}" for b in bullets]
+    else:
+        text = update_frontmatter_description(original, description) if description else original
+
+    today = datetime.now().strftime("%Y-%m-%d")
+
+    def render(fact: str) -> str:
+        line = f"- [{today}] {fact} {AUTO_MARKER}"
         if episode_rel:
-            bullet_lines.append(f"- **Detail (L2):** `{episode_rel}`")
-        path.write_text(header + "\n".join(bullet_lines) + "\n")
+            line += f" **Detail (L2):** `{episode_rel}`"
+        return line
+
+    for item in supersedes:
+        old = item["old_bullet"]
+        new = strip_bullet_date(" ".join(item["new_bullet"].splitlines()))
+        if not new or new == strip_bullet_date(old):
+            continue
+        text, replaced = replace_auto_extracted_bullet(text, old, render(new))
+        if not replaced:
+            log.warning("supersedes had no unique automatic match in %s: %r", path.name, old)
+            bullets.append(new)
+
+    known = {
+        strip_bullet_date(line) for line in text.splitlines() if line.startswith("- ")
+    }
+    additions = []
+    for bullet in bullets:
+        fact = strip_bullet_date(" ".join(bullet.splitlines()))
+        if fact and fact not in known:
+            additions.append(render(fact))
+            known.add(fact)
+
+    if additions:
+        if original is not None and heading:
+            additions.insert(0, f"## {heading}")
+        text = text.rstrip("\n") + "\n\n" + "\n".join(additions) + "\n"
+
+    if text != original:
+        TOPICS_DIR.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+
+def strip_bullet_date(text: str) -> str:
+    cleaned = AUTO_SUFFIX_RE.sub("", text.strip())
+    if cleaned.startswith("- "):
+        cleaned = cleaned[2:].strip()
+
+    return BULLET_DATE_RE.sub("", cleaned).strip()
+
+
+def update_frontmatter_description(text: str, description: str) -> str:
+    """Update the YAML frontmatter `description:` field if frontmatter is present."""
+    if not text.startswith("---\n"):
+        return text
+
+    end = text.find("\n---", 4)
+    if end == -1:
+        return text
+
+    frontmatter = text[4:end]
+    desc_re = re.compile(r"^description:[ \t]*.*$", re.MULTILINE)
+    if desc_re.search(frontmatter):
+        updated_fm = desc_re.sub(lambda _: f"description: {description}", frontmatter, count=1)
+    else:
+        updated_fm = f"{frontmatter}\ndescription: {description}"
+
+    return f"---\n{updated_fm}{text[end:]}"
+
+
+def replace_auto_extracted_bullet(
+    text: str,
+    old_bullet: str,
+    new_bullet: str,
+) -> tuple[str, bool]:
+    """Only a uniquely matched, explicitly owned line can be replaced."""
+    target = strip_bullet_date(old_bullet)
+    lines = text.splitlines(keepends=True)
+    matches = [
+        i for i, line in enumerate(lines)
+        if line.startswith("- ") and strip_bullet_date(line) == target
+    ]
+    if not target or len(matches) != 1:
+        return text, False
+
+    idx = matches[0]
+    if not AUTO_SUFFIX_RE.search(lines[idx].rstrip()):
+        return text, False
+    lines[idx] = new_bullet + ("\n" if lines[idx].endswith("\n") else "")
+    return "".join(lines), True
 
 
 def extract_pins_section(text: str) -> str:
@@ -674,7 +896,7 @@ def read_frontmatter_description(text: str) -> str:
     if end == -1:
         return ""
 
-    match = re.search(r"^description:\s*(.+)$", text[4:end], re.MULTILINE)
+    match = re.search(r"^description:[ \t]*(.*)$", text[4:end], re.MULTILINE)
     return match.group(1).strip().strip("\"'") if match else ""
 
 
@@ -710,17 +932,20 @@ def save_conversation_entry(conv_id: str, entry: dict) -> None:
     """
     Save one conversation's progress over the current state on disk.
 
-    Re-reads the state so that conversations recorded by the Stop hook while
-    the worker was running are kept.
+    Re-reads the state under a dedicated state lock so that conversations
+    recorded by the Stop hook while the worker was running are kept without racing.
     """
-    state = load_state()
-    state[conv_id] = entry
-    save_state(state)
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    with open(STATE_PATH.with_suffix(".lock"), "w") as lock_file:
+        fcntl.flock(lock_file, fcntl.LOCK_EX)
+        state = load_state()
+        state[conv_id] = entry
+        save_state(state)
 
 
 def save_state(state: dict) -> None:
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    tmp_path = STATE_PATH.with_suffix(".tmp")
+    tmp_path = STATE_PATH.with_suffix(f".{os.getpid()}.tmp")
     tmp_path.write_text(json.dumps(state, indent=2, ensure_ascii=False))
     tmp_path.replace(STATE_PATH)
 

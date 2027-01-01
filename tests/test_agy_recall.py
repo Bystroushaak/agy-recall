@@ -234,6 +234,7 @@ def setup_extractor(tmp_path: Path, monkeypatch) -> list[str]:
     monkeypatch.setattr(memory_extractor, "STATE_PATH", cache / "state.json")
     monkeypatch.setattr(memory_extractor, "LOCK_PATH", cache / "lock")
     monkeypatch.setattr(memory_extractor, "reindex_recall", lambda: None)
+    monkeypatch.setattr(agy_recall, "INDEX_PATH", cache / "index.sqlite")
     prompts = []
 
     def fake_agy(prompt: str, model: str) -> dict:
@@ -283,6 +284,9 @@ def test_read_new_turns_tolerates_partial_and_corrupt_lines(tmp_path: Path) -> N
 
 def test_long_slice_is_split_into_prompts_that_fit(tmp_path: Path, monkeypatch) -> None:
     prompts = setup_extractor(tmp_path, monkeypatch)
+    excerpts = memory_extractor.format_relevant_excerpts([("a.md", "Topic", "č" * 10000)])
+    assert len(excerpts.encode()) <= memory_extractor.MAX_RELEVANT_EXCERPTS_BYTES
+    monkeypatch.setattr(memory_extractor, "retrieve_relevant_topic_excerpts", lambda _: excerpts)
     transcript = write_transcript(tmp_path / "big.jsonl", 200, text="ř" * 1300)
     memory_extractor.save_state(
         {"big": {"transcript_path": str(transcript), "last_step_index": -1}}
@@ -291,6 +295,7 @@ def test_long_slice_is_split_into_prompts_that_fit(tmp_path: Path, monkeypatch) 
     memory_extractor.run_extraction(None, force=False, model="")
 
     assert len(prompts) > 1
+    assert all(excerpts in prompt for prompt in prompts)
     assert all(len(p.encode()) <= memory_extractor.MAX_PROMPT_BYTES for p in prompts)
     joined = "".join(prompts)
     assert all(joined.count(f"[step {i} |") == 1 for i in range(200))
@@ -326,3 +331,269 @@ def test_edited_chunk_is_recalled_again_in_same_conversation(
 
     note.write_text("target is new")
     assert "target is new" in ask("and the target now?")
+
+
+def test_supersedes_replaces_bullet_updates_description_and_preserves_l2(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    setup_extractor(tmp_path, monkeypatch)
+    monkeypatch.setattr(agy_recall, "INDEX_PATH", tmp_path / "index.sqlite")
+    monkeypatch.setattr(agy_recall, "EPISODES_DIR", tmp_path / "memory" / "episodes")
+
+    t1 = write_transcript(tmp_path / "s1.jsonl", 6, text="Deploy target is cluster A")
+    t2 = write_transcript(tmp_path / "s2.jsonl", 6, text="Moved deploy target to cluster B")
+    memory_extractor.apply_extraction(
+        "s1",
+        t1,
+        memory_extractor.read_new_turns(t1, -1),
+        {
+            "episode": {
+                "slug": "deploy-a",
+                "title": "Initial deploy",
+                "summary": "Configured cluster A",
+                "bullets": ["Deploy target is cluster A"],
+            },
+            "topic_updates": [
+                {
+                    "filename": "deploy.md",
+                    "name": "deploy",
+                    "description": "Deploy on cluster A",
+                    "section_heading": "Cluster",
+                    "bullets": ["Deploy target is cluster A"],
+                    "supersedes": [],
+                }
+            ],
+            "now_live_bullets": [],
+        },
+    )
+    memory_extractor.apply_extraction(
+        "s2",
+        t2,
+        memory_extractor.read_new_turns(t2, -1),
+        {
+            "episode": {
+                "slug": "deploy-b",
+                "title": "Cluster migration",
+                "summary": "Moved to cluster B",
+                "bullets": ["Deploy target moved to cluster B"],
+            },
+            "topic_updates": [
+                {
+                    "filename": "deploy.md",
+                    "name": "deploy",
+                    "description": "Deploy on cluster B",
+                    "section_heading": "",
+                    "bullets": [],
+                    "supersedes": [
+                        {
+                            "old_bullet": "Deploy target is cluster A",
+                            "new_bullet": "Deploy target is cluster B",
+                        }
+                    ],
+                }
+            ],
+            "now_live_bullets": [],
+        },
+    )
+
+    topic_text = (tmp_path / "memory" / "topics" / "deploy.md").read_text()
+    assert "description: Deploy on cluster B" in topic_text
+    assert "cluster B" in topic_text
+    assert "cluster A" not in topic_text
+    assert "deploy-b.md" in topic_text
+    assert "deploy-a.md" not in topic_text
+
+    embedder = make_fake_embedder({"cluster": [1.0, 0.0, 0.0], "deploy": [1.0, 0.0, 0.0]})
+    sources = [agy_recall.MemorySource(scope="local", directory=tmp_path / "memory" / "topics")]
+    with agy_recall.open_index(tmp_path / "index.sqlite") as db:
+        agy_recall.update_index(db, sources, lambda: embedder)
+        hits = agy_recall.recall(
+            db,
+            embedder,
+            "where is the deploy cluster?",
+            scopes={"local"},
+            top_k=3,
+            threshold=0.5,
+            exclude=set(),
+        )
+
+    assert len(hits) == 1
+    assert "cluster B" in hits[0].body
+    assert "cluster A" not in hits[0].body
+
+    agy_recall.run_search_episodes("cluster A", 10)
+    assert "deploy-a" in capsys.readouterr().out
+
+
+def test_supersedes_protects_manual_sections_and_falls_back_on_miss(
+    tmp_path: Path, monkeypatch
+) -> None:
+    setup_extractor(tmp_path, monkeypatch)
+    topics = tmp_path / "memory" / "topics"
+    topics.mkdir()
+    topic_path = topics / "deploy.md"
+    topic_path.write_text(
+        "---\n"
+        "name: deploy\n"
+        "description: Old\n"
+        "---\n\n"
+        "## Manual notes\n"
+        "- Deploy target is cluster A\n\n"
+        "## Auto notes\n"
+        "- [2026-12-01] Auto fact one\n"
+        "- **Detail (L2):** `episodes/2026-12-01-auto.md`\n"
+    )
+
+    memory_extractor.apply_topic_update(
+        {
+            "filename": "deploy.md",
+            "name": "deploy",
+            "description": "",
+            "section_heading": "Updates",
+            "bullets": [],
+            "supersedes": [
+                {
+                    "old_bullet": "Deploy target is cluster A",
+                    "new_bullet": "Deploy target is cluster B",
+                },
+                {
+                    "old_bullet": "Nonexistent bullet",
+                    "new_bullet": "Fallback fact",
+                },
+            ],
+        },
+        "episodes/2027-01-01-update.md",
+    )
+
+    updated = topic_path.read_text()
+    assert "- Deploy target is cluster A" in updated
+    assert "Deploy target is cluster B" in updated
+    assert "Fallback fact" in updated
+
+
+def test_extractor_prompt_includes_relevant_topic_excerpts(tmp_path: Path, monkeypatch) -> None:
+    prompts = setup_extractor(tmp_path, monkeypatch)
+    topics = tmp_path / "memory" / "topics"
+    topics.mkdir()
+    (topics / "deploy.md").write_text(
+        "---\n"
+        "name: deploy\n"
+        "description: Deploy notes\n"
+        "---\n\n"
+        "## Cluster\n"
+        "- [2026-12-01] Deploy target is cluster A\n"
+        "- **Detail (L2):** `episodes/2026-12-01-deploy.md`\n"
+    )
+    transcript = write_transcript(tmp_path / "s.jsonl", 60, text="We moved the deploy cluster target.")
+    memory_extractor.save_state({"s": {"transcript_path": str(transcript), "last_step_index": -1}})
+
+    memory_extractor.run_extraction(None, force=False, model="")
+
+    assert len(prompts) == 1
+    assert "Relevant excerpts from existing L1 topics:" in prompts[0]
+    assert "Deploy target is cluster A" in prompts[0]
+
+
+def test_partial_batch_failure_still_reindexes_applied_work(tmp_path: Path, monkeypatch) -> None:
+    setup_extractor(tmp_path, monkeypatch)
+    reindexed = []
+    monkeypatch.setattr(memory_extractor, "reindex_recall", lambda: reindexed.append(True))
+
+    transcript = write_transcript(tmp_path / "big.jsonl", 200, text="ř" * 1300)
+    memory_extractor.save_state({"big": {"transcript_path": str(transcript), "last_step_index": -1}})
+
+    original_apply = memory_extractor.apply_extraction
+    calls = 0
+
+    def fail_on_second(conv_id, tr, batch, result):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("disk hiccup")
+        return original_apply(conv_id, tr, batch, result)
+
+    monkeypatch.setattr(memory_extractor, "apply_extraction", fail_on_second)
+    memory_extractor.run_extraction(None, force=False, model="")
+
+    assert calls == 2
+    assert len(reindexed) == 1
+    assert memory_extractor.load_state()["big"]["last_step_index"] >= 0
+
+
+def test_manual_and_legacy_bullets_stay_protected_in_mixed_section(tmp_path, monkeypatch):
+    setup_extractor(tmp_path, monkeypatch)
+    path = memory_extractor.TOPICS_DIR / "deploy.md"
+    path.parent.mkdir()
+    original = "## Notes\n- Manual\n- Legacy\n- **Detail (L2):** `episodes/old.md`\n"
+    path.write_text(original)
+    update = memory_extractor.apply_topic_update
+    update({"filename": path.name, "bullets": ["Auto", "Sibling"]}, "episodes/a.md")
+    changes = [
+        {"old_bullet": old, "new_bullet": f"Updated {old}"}
+        for old in ("Manual", "Legacy", "Auto")
+    ]
+    update({"filename": path.name, "supersedes": changes}, "episodes/b.md")
+    text = path.read_text()
+    assert text.startswith(original)
+    for change in changes:
+        line, = [line for line in text.splitlines() if change["new_bullet"] in line]
+        assert "episodes/b.md" in line
+    assert "episodes/a.md" in next(line for line in text.splitlines() if "Sibling" in line)
+
+
+def test_repeated_facts_ignore_date_marker_and_link(tmp_path, monkeypatch):
+    setup_extractor(tmp_path, monkeypatch)
+    topic = {"filename": "deploy.md", "bullets": ["Deploy A", "Deploy A"]}
+    memory_extractor.apply_topic_update(topic, "episodes/a.md")
+    path = memory_extractor.TOPICS_DIR / "deploy.md"
+    original = path.read_text()
+    assert original.count("Deploy A") == 1
+    topic["bullets"] = ["- [2026-01-01] Deploy A", original.splitlines()[-1]]
+    memory_extractor.apply_topic_update(topic, "episodes/b.md")
+    assert path.read_text() == original
+
+
+def test_empty_description_does_not_consume_next_field(tmp_path, monkeypatch):
+    setup_extractor(tmp_path, monkeypatch)
+    path = memory_extractor.TOPICS_DIR / "deploy.md"
+    path.parent.mkdir()
+    original = "---\ndescription:\nname: deploy\n---\n\n# Deploy\n"
+    path.write_text(original)
+    assert agy_recall.split_frontmatter(original)[0] == ""
+    assert memory_extractor.read_frontmatter_description(original) == ""
+    memory_extractor.apply_topic_update({"filename": path.name, "description": "New"}, None)
+    assert path.read_text() == original.replace("description:", "description: New")
+
+
+def test_next_batch_reads_current_topics_before_reindex(tmp_path, monkeypatch):
+    setup_extractor(tmp_path, monkeypatch)
+    topics = memory_extractor.TOPICS_DIR
+    topics.mkdir()
+    path = topics / "deploy.md"
+    path.write_text("- Deploy A")
+    embed = make_fake_embedder({"Deploy": [1., 0., 0.]})
+    monkeypatch.setattr(agy_recall, "load_embedder", lambda: embed)
+    sources = [agy_recall.MemorySource(scope="local", directory=topics)]
+    with agy_recall.open_index(agy_recall.INDEX_PATH) as db:
+        agy_recall.update_index(db, sources, lambda: embed)
+    assert memory_extractor.retrieve_excerpts_via_index("Deploy")
+    path.write_text("- Deploy B")
+    (topics / "new.md").write_text("- Deploy C")
+    turns = memory_extractor.read_new_turns(write_transcript(tmp_path / "s", 1, "Deploy"), -1)
+    excerpts = memory_extractor.retrieve_relevant_topic_excerpts(turns)
+    assert "Deploy B" in excerpts and "Deploy C" in excerpts
+    assert "Deploy A" not in excerpts
+
+
+def test_ambiguous_correction_appends_once(tmp_path, monkeypatch, caplog):
+    setup_extractor(tmp_path, monkeypatch)
+    path = memory_extractor.TOPICS_DIR / "deploy.md"
+    path.parent.mkdir()
+    original = "- [2026-01-01] A <!-- agy:auto -->\n- [2026-02-01] A <!-- agy:auto -->\n"
+    path.write_text(original)
+    topic = {"filename": path.name, "supersedes": [{"old_bullet": "A", "new_bullet": "B"}]}
+    for _ in range(2):
+        memory_extractor.apply_topic_update(topic, "episodes/b.md")
+    assert path.read_text().startswith(original)
+    assert path.read_text().count("] B ") == 1
+    assert "no unique automatic match" in caplog.text

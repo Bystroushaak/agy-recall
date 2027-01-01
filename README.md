@@ -21,6 +21,7 @@ Memory is split into three progressive-disclosure tiers under `~/.gemini/config/
 - **Lived vs. witnessed:** Direct session events are kept distinct from imported/external notes, which are attributed to their source.
 - **As-of vantage:** Entries capture what was known, decided, or open at that moment without retrospective hindsight.
 - **Slice-only extraction:** Each run processes only newly accumulated transcript steps (tracked by `last_step_index`), avoiding re-narration of already-known state.
+- **L1 corrections.** The extractor compares the transcript with up to six relevant excerpts (16,000 bytes total). If the index is stale, it searches the current topic files lexically. New facts carry a date, an `<!-- agy:auto -->` marker and a link to their L2 episode when available. A `supersedes` correction replaces one uniquely matching marked line and updates its source. Old episodes remain searchable. Remove the marker when taking over a line manually. Unmarked legacy notes are preserved. Missing or ambiguous matches log a warning and append the correction unless the fact is already present.
 - **No telephone game on consolidation:** Rewriting an L1 topic should re-read underlying L2 episodes or transcripts, not summarize L1 from L1.
 - **`read once -> decide -> pin`:** Reading an old L2 episode via `recall` is explicitly transient (rolls out with the context window). Anything that should stay active goes into `NOW.md` under `## Pinned` with a TTL.
 
