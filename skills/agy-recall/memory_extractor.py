@@ -44,6 +44,9 @@ MIN_USER_TURNS_IDLE = 2
 IDLE_SECONDS = 15 * 60
 MAX_TURN_CHARS = 1200
 AGY_TIMEOUT_SECONDS = 180
+# Linux caps a single argv string at 128 KiB (MAX_ARG_STRLEN); leave some headroom.
+MAX_PROMPT_BYTES = 120_000
+TURN_SEPARATOR = "\n\n"
 
 MAP_START_MARKER = "<!-- AUTO-GENERATED-MAP-START -->"
 MAP_END_MARKER = "<!-- AUTO-GENERATED-MAP-END -->"
@@ -186,10 +189,14 @@ def run_extraction(target_conversation: str | None, force: bool, model: str) -> 
         candidates = collect_candidates(state, target_conversation)
         changed = False
         for conv_id, transcript in candidates:
-            if process_conversation(state, conv_id, transcript, force=force, model=model):
-                changed = True
+            try:
+                if process_conversation(state, conv_id, transcript, force=force, model=model):
+                    changed = True
+            except Exception:
+                if target_conversation:
+                    raise
+                log.exception("extraction failed for %s; continuing with the rest", conv_id)
 
-        save_state(state)
         if changed:
             rebuild_topic_map()
             reindex_recall()
@@ -241,25 +248,59 @@ def process_conversation(
         if not (enough_active or enough_idle):
             return False
 
-    prompt = build_extraction_prompt(conv_id, turns)
-    log.info(
-        "extracting %s (%d turns, steps %d..%d) with %s",
-        conv_id,
-        len(turns),
-        turns[0].step_index,
-        turns[-1].step_index,
-        model or "default",
-    )
-    result = invoke_agy_extractor(prompt, model)
-    if result is None:
-        return False
+    changed = False
+    while turns:
+        batch = take_batch(conv_id, turns)
+        turns = turns[len(batch) :]
+        prompt = build_extraction_prompt(conv_id, batch)
+        log.info(
+            "extracting %s (%d turns, steps %d..%d) with %s",
+            conv_id,
+            len(batch),
+            batch[0].step_index,
+            batch[-1].step_index,
+            model or "default",
+        )
+        result = invoke_agy_extractor(prompt, model)
+        if result is None:
+            break
 
-    entry["last_step_index"] = turns[-1].step_index
-    entry["last_extracted_at"] = datetime.now().isoformat(timespec="seconds")
-    if result.get("skip", False):
-        log.info("extractor returned skip=true for %s", conv_id)
-        return False
+        if result.get("skip", False):
+            log.info("extractor returned skip=true for %s", conv_id)
+        else:
+            apply_extraction(conv_id, transcript, batch, result)
+            changed = True
 
+        entry["last_step_index"] = batch[-1].step_index
+        entry["last_extracted_at"] = datetime.now().isoformat(timespec="seconds")
+        save_conversation_entry(conv_id, entry)
+
+    return changed
+
+
+def take_batch(conv_id: str, turns: list[TranscriptTurn]) -> list[TranscriptTurn]:
+    """
+    Return the longest leading run of turns whose prompt fits in one argument.
+
+    Always returns at least one turn so that the caller makes progress.
+    """
+    size = len(build_extraction_prompt(conv_id, []).encode())
+    count = 0
+    for turn in turns:
+        size += len(format_turn(turn).encode()) + len(TURN_SEPARATOR)
+        if count and size > MAX_PROMPT_BYTES:
+            break
+        count += 1
+
+    return turns[:count]
+
+
+def apply_extraction(
+    conv_id: str,
+    transcript: Path,
+    turns: list[TranscriptTurn],
+    result: dict,
+) -> None:
     episode_rel = write_episode(conv_id, transcript, turns, result.get("episode"))
     for topic in result.get("topic_updates", []):
         apply_topic_update(topic, episode_rel)
@@ -275,16 +316,27 @@ def process_conversation(
         len(result.get("topic_updates", [])),
         len(now_bullets),
     )
-    return True
 
 
 def read_new_turns(transcript_path: Path, after_step: int) -> list[TranscriptTurn]:
+    """
+    Read user and assistant turns recorded after a given step.
+
+    The transcript may be read while it is being written. An unparsable last
+    line is left for the next run; an unparsable line elsewhere is skipped.
+    Lines are split as bytes, because str.splitlines() also splits on
+    characters such as U+2028 that are legal inside JSON strings.
+    """
     turns = []
-    for raw_line in transcript_path.read_text().splitlines():
-        if not raw_line.strip():
+    raw_lines = [line for line in transcript_path.read_bytes().splitlines() if line.strip()]
+    for line_index, raw_line in enumerate(raw_lines):
+        try:
+            record = json.loads(raw_line)
+        except ValueError:
+            if line_index < len(raw_lines) - 1:
+                log.warning("skipping corrupt line in %s", transcript_path)
             continue
 
-        record = json.loads(raw_line)
         step_index = int(record.get("step_index", -1))
         if step_index <= after_step:
             continue
@@ -336,8 +388,7 @@ def truncate_text(text: str, limit: int) -> str:
 def build_extraction_prompt(conv_id: str, turns: list[TranscriptTurn]) -> str:
     now_text = NOW_PATH.read_text().strip() if NOW_PATH.exists() else "(empty)"
     topics_catalog = format_topics_catalog()
-    dialogue_lines = [f"[step {t.step_index} | {t.role}] {t.text}" for t in turns]
-    dialogue = "\n\n".join(dialogue_lines)
+    dialogue = TURN_SEPARATOR.join(format_turn(t) for t in turns)
 
     return (
         "You are a background dry-index distiller for a local AI memory store.\n"
@@ -359,6 +410,10 @@ def build_extraction_prompt(conv_id: str, turns: list[TranscriptTurn]) -> str:
         f"Existing L1 topic files:\n{topics_catalog}\n\n"
         f"New transcript slice (conversation {conv_id}):\n{dialogue}\n"
     )
+
+
+def format_turn(turn: TranscriptTurn) -> str:
+    return f"[step {turn.step_index} | {turn.role}] {turn.text}"
 
 
 def format_topics_catalog() -> str:
@@ -400,6 +455,9 @@ def invoke_agy_extractor(prompt: str, model: str) -> dict | None:
         )
     except subprocess.TimeoutExpired:
         log.error("agy extractor timed out after %ds", AGY_TIMEOUT_SECONDS)
+        return None
+    except OSError as e:
+        log.error("could not run agy extractor: %s", e)
         return None
 
     if proc.returncode != 0:
@@ -646,6 +704,18 @@ def load_state() -> dict:
         return {}
 
     return json.loads(STATE_PATH.read_text())
+
+
+def save_conversation_entry(conv_id: str, entry: dict) -> None:
+    """
+    Save one conversation's progress over the current state on disk.
+
+    Re-reads the state so that conversations recorded by the Stop hook while
+    the worker was running are kept.
+    """
+    state = load_state()
+    state[conv_id] = entry
+    save_state(state)
 
 
 def save_state(state: dict) -> None:

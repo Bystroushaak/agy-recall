@@ -205,3 +205,124 @@ def test_update_now_live_state_preserves_pins_section(tmp_path: Path, monkeypatc
     assert "- New live bullet" in updated
     assert "## Pinned" in updated
     assert "- [ttl: 2026-12-31] Keep this pin" in updated
+
+
+def write_transcript(path: Path, steps: int, text: str = "hello", tail: str = "") -> Path:
+    lines = [
+        json.dumps(
+            {
+                "step_index": i,
+                "type": "USER_INPUT" if i % 10 == 0 else "PLANNER_RESPONSE",
+                "content": text,
+            }
+        )
+        for i in range(steps)
+    ]
+    path.write_text("\n".join(lines) + "\n" + tail)
+    return path
+
+
+def setup_extractor(tmp_path: Path, monkeypatch) -> list[str]:
+    """Point the extractor at tmp_path, stub `agy`, and return the list of its prompts."""
+    memory = tmp_path / "memory"
+    memory.mkdir()
+    cache = tmp_path / "cache"
+    monkeypatch.setattr(memory_extractor, "TOPICS_DIR", memory / "topics")
+    monkeypatch.setattr(memory_extractor, "EPISODES_DIR", memory / "episodes")
+    monkeypatch.setattr(memory_extractor, "NOW_PATH", memory / "NOW.md")
+    monkeypatch.setattr(memory_extractor, "CACHE_DIR", cache)
+    monkeypatch.setattr(memory_extractor, "STATE_PATH", cache / "state.json")
+    monkeypatch.setattr(memory_extractor, "LOCK_PATH", cache / "lock")
+    monkeypatch.setattr(memory_extractor, "reindex_recall", lambda: None)
+    prompts = []
+
+    def fake_agy(prompt: str, model: str) -> dict:
+        prompts.append(prompt)
+        topic = {"filename": "a.md", "name": "a", "description": "A", "bullets": ["fact"]}
+        return {"skip": False, "topic_updates": [topic], "now_live_bullets": []}
+
+    monkeypatch.setattr(memory_extractor, "invoke_agy_extractor", fake_agy)
+    return prompts
+
+
+def test_failing_conversation_does_not_repeat_or_block_others(tmp_path: Path, monkeypatch) -> None:
+    prompts = setup_extractor(tmp_path, monkeypatch)
+    state = {}
+    for name in ("first", "broken", "last"):
+        transcript = write_transcript(tmp_path / f"{name}.jsonl", 60)
+        state[name] = {"transcript_path": str(transcript), "last_step_index": -1}
+    memory_extractor.save_state(state)
+
+    original = memory_extractor.read_new_turns
+
+    def read_or_fail(path: Path, after_step: int):
+        if path.stem == "broken":
+            raise RuntimeError("boom")
+        return original(path, after_step)
+
+    monkeypatch.setattr(memory_extractor, "read_new_turns", read_or_fail)
+    for _ in range(3):
+        memory_extractor.run_extraction(None, force=False, model="")
+
+    assert len(prompts) == 2
+    saved = memory_extractor.load_state()
+    assert saved["first"]["last_step_index"] == 59
+    assert saved["last"]["last_step_index"] == 59
+    assert saved["broken"]["last_step_index"] == -1
+
+
+def test_read_new_turns_tolerates_partial_and_corrupt_lines(tmp_path: Path) -> None:
+    path = write_transcript(tmp_path / "t.jsonl", 2, tail='{"step_index": 2, "ty')
+    assert [t.step_index for t in memory_extractor.read_new_turns(path, -1)] == [0, 1]
+
+    record = {"step_index": 3, "type": "USER_INPUT", "content": "a\u2028b"}
+    with path.open("a") as f:
+        f.write("\n" + json.dumps(record, ensure_ascii=False) + "\n")
+    assert [t.step_index for t in memory_extractor.read_new_turns(path, -1)] == [0, 1, 3]
+
+
+def test_long_slice_is_split_into_prompts_that_fit(tmp_path: Path, monkeypatch) -> None:
+    prompts = setup_extractor(tmp_path, monkeypatch)
+    transcript = write_transcript(tmp_path / "big.jsonl", 200, text="ř" * 1300)
+    memory_extractor.save_state(
+        {"big": {"transcript_path": str(transcript), "last_step_index": -1}}
+    )
+
+    memory_extractor.run_extraction(None, force=False, model="")
+
+    assert len(prompts) > 1
+    assert all(len(p.encode()) <= memory_extractor.MAX_PROMPT_BYTES for p in prompts)
+    joined = "".join(prompts)
+    assert all(joined.count(f"[step {i} |") == 1 for i in range(200))
+    assert memory_extractor.load_state()["big"]["last_step_index"] == 199
+
+
+def test_edited_chunk_is_recalled_again_in_same_conversation(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    mem_dir = tmp_path / "memory"
+    mem_dir.mkdir()
+    note = mem_dir / "deploy.md"
+    monkeypatch.setattr(agy_recall, "INDEX_PATH", tmp_path / "index.sqlite")
+    monkeypatch.setattr(agy_recall, "SHOWN_DIR", tmp_path / "shown")
+    embedder = make_fake_embedder({"target": [1.0, 0.0, 0.0]})
+    monkeypatch.setattr(agy_recall, "load_embedder", lambda: embedder)
+    config = agy_recall.Config(
+        threshold=0.5,
+        top_k=3,
+        min_prompt_chars=5,
+        sources=[agy_recall.MemorySource(scope="local", directory=mem_dir)],
+    )
+
+    def ask(prompt: str) -> str:
+        agy_recall.run_invocation_hook(
+            config, {"conversationId": "conv-1", "lastUserInput": prompt}
+        )
+        return capsys.readouterr().out
+
+    note.write_text("target is old")
+    assert "target is old" in ask("what is the target?")
+    assert ask("the target again?").strip() == "{}"
+
+    note.write_text("target is new")
+    assert "target is new" in ask("and the target now?")
