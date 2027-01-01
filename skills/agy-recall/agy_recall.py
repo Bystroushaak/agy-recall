@@ -212,13 +212,13 @@ def run_invocation_hook(config: Config, event: dict) -> None:
             scopes=ALWAYS_ACTIVE_SCOPES,
             top_k=config.top_k,
             threshold=config.threshold,
-            exclude=state.shown_chunk_ids,
+            exclude=state.shown_chunk_keys,
         )
 
-    new_shown = state.shown_chunk_ids | {r.chunk_id for r in recollections}
+    new_shown = state.shown_chunk_keys | {r.chunk_key for r in recollections}
     write_conversation_state(
         state_path,
-        ConversationState(shown_chunk_ids=new_shown, last_prompt_sha=prompt_sha),
+        ConversationState(shown_chunk_keys=new_shown, last_prompt_sha=prompt_sha),
     )
 
     if not recollections:
@@ -649,7 +649,7 @@ def recall(
     scopes: set[str],
     top_k: int,
     threshold: float,
-    exclude: set[int],
+    exclude: set[str],
 ) -> list[Recollection]:
     """
     Find stored chunks closest to a query text.
@@ -661,37 +661,46 @@ def recall(
         scopes: Active scopes to search.
         top_k: Maximum number of chunks to return.
         threshold: Minimum cosine similarity.
-        exclude: Chunk IDs already shown in this conversation.
+        exclude: Keys (see `chunk_key`) of chunks already shown in this conversation.
 
     Returns:
         Matching chunks sorted by descending similarity.
     """
     placeholders = ",".join("?" * len(scopes))
     rows = db.execute(
-        "SELECT c.id, c.path, c.heading, c.body, c.vector FROM chunks c"
+        "SELECT c.path, c.heading, c.body, c.vector FROM chunks c"
         f" JOIN files f ON f.path = c.path WHERE f.scope IN ({placeholders})",
         sorted(scopes),
     ).fetchall()
-    rows = [row for row in rows if row[0] not in exclude]
+    rows = [row for row in rows if chunk_key(*row[:3]) not in exclude]
     if not rows:
         return []
 
-    matrix = np.stack([np.frombuffer(row[4], dtype=np.float32) for row in rows])
+    matrix = np.stack([np.frombuffer(row[3], dtype=np.float32) for row in rows])
     dense_scores = matrix @ embedder([text])[0]
     rare_scores, support_boosts = compute_lexical_signals(text, rows)
     similarities = np.minimum(1.0, np.maximum(dense_scores + support_boosts, rare_scores))
     best = np.argsort(-similarities)[:top_k]
     return [
         Recollection(
-            chunk_id=rows[i][0],
-            path=Path(rows[i][1]),
-            heading=rows[i][2],
-            body=rows[i][3],
+            chunk_key=chunk_key(*rows[i][:3]),
+            path=Path(rows[i][0]),
+            heading=rows[i][1],
+            body=rows[i][2],
             similarity=float(similarities[i]),
         )
         for i in best
         if similarities[i] >= threshold
     ]
+
+
+def chunk_key(path: str, heading: str, body: str) -> str:
+    """
+    Identify a chunk by its content, so an edited chunk counts as unseen.
+
+    SQLite row IDs do not work for this: they are reused after a file is re-indexed.
+    """
+    return hashlib.sha256("\0".join((path, heading, body)).encode()).hexdigest()
 
 
 def compute_lexical_signals(query: str, rows: list[tuple]) -> tuple[np.ndarray, np.ndarray]:
@@ -710,7 +719,7 @@ def compute_lexical_signals(query: str, rows: list[tuple]) -> tuple[np.ndarray, 
         return rare_scores, support_boosts
 
     doc_tokens_list = [
-        set(normalize_tokens(f"{Path(row[1]).stem} {row[2]} {row[3]}")) for row in rows
+        set(normalize_tokens(f"{Path(row[0]).stem} {row[1]} {row[2]}")) for row in rows
     ]
     max_idf = math.log(doc_count + 1)
     if max_idf <= 0.0:
@@ -793,11 +802,11 @@ def render_recollections(recollections: list[Recollection], threshold: float) ->
 
 def read_conversation_state(path: Path) -> ConversationState:
     if not path.exists():
-        return ConversationState(shown_chunk_ids=set(), last_prompt_sha="")
+        return ConversationState(shown_chunk_keys=set(), last_prompt_sha="")
 
     raw = json.loads(path.read_text())
     return ConversationState(
-        shown_chunk_ids=set(raw.get("shown_chunk_ids", [])),
+        shown_chunk_keys=set(raw.get("shown_chunk_keys", [])),
         last_prompt_sha=raw.get("last_prompt_sha", ""),
     )
 
@@ -805,7 +814,7 @@ def read_conversation_state(path: Path) -> ConversationState:
 def write_conversation_state(path: Path, state: ConversationState) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
-        "shown_chunk_ids": sorted(state.shown_chunk_ids),
+        "shown_chunk_keys": sorted(state.shown_chunk_keys),
         "last_prompt_sha": state.last_prompt_sha,
     }
     path.write_text(json.dumps(payload))
@@ -870,7 +879,7 @@ class IndexReport:
 
 @dataclass
 class Recollection:
-    chunk_id: int
+    chunk_key: str
     path: Path
     heading: str
     body: str
@@ -879,7 +888,7 @@ class Recollection:
 
 @dataclass
 class ConversationState:
-    shown_chunk_ids: set[int]
+    shown_chunk_keys: set[str]
     last_prompt_sha: str
 
 
